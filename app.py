@@ -9,6 +9,7 @@ import sys
 from datetime import datetime, timedelta
 import re
 import time
+import threading
 
 app = Flask(__name__)
 
@@ -30,6 +31,8 @@ PROCESSED_WEBHOOKS = {}
 CACHE_VENDOR = {'EDJS': {}, 'MD': {}, 'RAJAWALI': {}}
 CACHE_VENDOR_TIMESTAMP = {'EDJS': None, 'MD': None, 'RAJAWALI': None}
 VENDOR_SHEETS = ['EDJS', 'MD', 'RAJAWALI']
+IS_UPDATING_SAP = False
+IS_UPDATING_VENDORS = {'EDJS': False, 'MD': False, 'RAJAWALI': False}
 
 # ==========================================
 # 2. DATABASE KATA (KAMUS & FILTER PINTAR)
@@ -157,17 +160,9 @@ def connect_google_sheet():
         log(f"Error GSheet: {e}")
         return None
 
-def get_vendor_data(sheet_name):
-    global CACHE_VENDOR, CACHE_VENDOR_TIMESTAMP
-    now = datetime.now()
-    
-    cached = CACHE_VENDOR.get(sheet_name, {})
-    cached_ts = CACHE_VENDOR_TIMESTAMP.get(sheet_name)
-    
-    if cached and cached_ts and (now - cached_ts).total_seconds() < CACHE_DURATION:
-        return cached
-        
-    log(f"🔄 Download Data {sheet_name} dari Cloud...")
+def fetch_vendor_background(sheet_name):
+    global CACHE_VENDOR, CACHE_VENDOR_TIMESTAMP, IS_UPDATING_VENDORS
+    log(f"🔄 (Background) Download {sheet_name} dimulai...")
     try:
         json_creds = os.environ.get("GOOGLE_JSON_KEY")
         if json_creds:
@@ -177,65 +172,67 @@ def get_vendor_data(sheet_name):
         elif os.path.exists("kunci_rahasia.json"):
             scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
             creds = ServiceAccountCredentials.from_json_keyfile_name("kunci_rahasia.json", scope)
-        else: 
-            log("⚠️ Kunci rahasia JSON tidak ditemukan!")
-            return cached
+        else: return
 
         client = gspread.authorize(creds)
-        
-        try:
-            sheet = client.open_by_key(SHEET_ID).worksheet(sheet_name)
-        except gspread.exceptions.WorksheetNotFound:
-            log(f"⚠️ Tab bernama '{sheet_name}' TIDAK DITEMUKAN di Spreadsheet!")
-            return cached
+        try: sheet = client.open_by_key(SHEET_ID).worksheet(sheet_name)
+        except: return
             
         raw_rows = sheet.get_all_values()
-        
-        if len(raw_rows) < 2:
-            return cached
+        if len(raw_rows) < 2: return
             
         headers = [str(h).strip().lower() for h in raw_rows[0]]
-        
         idx_pn = next((i for i, h in enumerate(headers) if "material" in h and "desc" not in h), -1)
         idx_desc = next((i for i, h in enumerate(headers) if "desc" in h), -1)
         idx_qty = next((i for i, h in enumerate(headers) if "stock" in h or "qty" in h), -1)
         idx_loc = next((i for i, h in enumerate(headers) if "loc" in h or "plant" in h), -1)
         
-        if idx_pn == -1 or idx_qty == -1:
-            log(f"⚠️ Gagal menemukan kolom 'Material' atau 'Total Stock' di tab {sheet_name}.")
-            return cached
+        if idx_pn == -1 or idx_qty == -1: return
             
         result = {}
         for row in raw_rows[1:]:
             if len(row) <= max(idx_pn, idx_qty): continue
-            
             pn_raw = str(row[idx_pn]).strip()
             pn_norm = normalize_pn(pn_raw)
             loc = str(row[idx_loc]).strip() if idx_loc != -1 and len(row) > idx_loc else sheet_name
             
-            try: 
-                qty = float(re.sub(r'[^\d.]', '', str(row[idx_qty])))
-            except ValueError: 
-                qty = 0.0
+            try: qty = float(re.sub(r'[^\d.]', '', str(row[idx_qty])))
+            except: qty = 0.0
                 
             desc = str(row[idx_desc]).strip() if idx_desc != -1 and len(row) > idx_desc else pn_raw
             
             if pn_norm and pn_raw.lower() not in ["nan", "", "none"]:
                 if pn_norm not in result:
                     result[pn_norm] = {'pn': pn_raw, 'desc': desc, 'details': {}}
-                
                 if loc not in result[pn_norm]['details']:
                     result[pn_norm]['details'][loc] = 0
                 result[pn_norm]['details'][loc] += qty
                     
         CACHE_VENDOR[sheet_name] = result
-        CACHE_VENDOR_TIMESTAMP[sheet_name] = now
-        log(f"✅ {sheet_name} (Cloud) dimuat: {len(result)} item unik.")
-        return result
-        
+        CACHE_VENDOR_TIMESTAMP[sheet_name] = datetime.now()
+        log(f"✅ (Background) Sukses {sheet_name}: {len(result)} item.")
     except Exception as e:
-        log(f"💥 ERROR FATAL {sheet_name}: {e}")
-        return cached
+        log(f"💥 ERROR (Background) {sheet_name}: {e}")
+    finally:
+        IS_UPDATING_VENDORS[sheet_name] = False
+
+def get_vendor_data(sheet_name):
+    global CACHE_VENDOR, CACHE_VENDOR_TIMESTAMP, IS_UPDATING_VENDORS
+    now = datetime.now()
+    cached = CACHE_VENDOR.get(sheet_name, {})
+    cached_ts = CACHE_VENDOR_TIMESTAMP.get(sheet_name)
+
+    if not cached:
+        IS_UPDATING_VENDORS[sheet_name] = True
+        fetch_vendor_background(sheet_name)
+        return CACHE_VENDOR.get(sheet_name, {})
+
+    if cached_ts and (now - cached_ts).total_seconds() >= CACHE_DURATION:
+        if not IS_UPDATING_VENDORS.get(sheet_name):
+            IS_UPDATING_VENDORS[sheet_name] = True
+            threading.Thread(target=fetch_vendor_background, args=(sheet_name,)).start()
+
+    return cached
 
 
 def sync_kamus():
@@ -321,21 +318,20 @@ def smart_clean_keyword(text):
             
     return " ".join(final_words)
 
-def get_data_lightweight():
-    global CACHE_DATA, CACHE_TIMESTAMP
-    now = datetime.now()
-    if CACHE_DATA and CACHE_TIMESTAMP and (now - CACHE_TIMESTAMP).total_seconds() < CACHE_DURATION:
-        return CACHE_DATA
-
-    log("🔄 Download Data Baru...")
+def fetch_sap_background():
+    global CACHE_DATA, CACHE_TIMESTAMP, IS_UPDATING_SAP
+    log("🔄 (Background) Download Data SAP dimulai...")
     try:
         sheet = connect_google_sheet()
-        if not sheet: return []
+        if not sheet: 
+            IS_UPDATING_SAP = False
+            return
         raw_rows = sheet.get_all_values()
-        if len(raw_rows) < 2: return []
+        if len(raw_rows) < 2: 
+            IS_UPDATING_SAP = False
+            return
         
         headers = [h.strip().lower() for h in raw_rows[0]]
-        
         idx = {
             'desc': next((i for i, h in enumerate(headers) if "desc" in h), -1),
             'mat': next((i for i, h in enumerate(headers) if "material" in h and "desc" not in h), -1),
@@ -368,12 +364,28 @@ def get_data_lightweight():
             })
             
         CACHE_DATA = clean_data
-        CACHE_TIMESTAMP = now
-        log(f"✅ Berhasil Cache {len(clean_data)} item.")
-        return CACHE_DATA
+        CACHE_TIMESTAMP = datetime.now()
+        log(f"✅ (Background) Sukses Cache SAP {len(clean_data)} item.")
     except Exception as e: 
-        log(f"⚠️ Gagal: {e}")
+        log(f"⚠️ (Background) Gagal SAP: {e}")
+    finally:
+        IS_UPDATING_SAP = False
+
+def get_data_lightweight():
+    global CACHE_DATA, CACHE_TIMESTAMP, IS_UPDATING_SAP
+    now = datetime.now()
+
+    if not CACHE_DATA:
+        IS_UPDATING_SAP = True
+        fetch_sap_background()
         return CACHE_DATA
+
+    if CACHE_TIMESTAMP and (now - CACHE_TIMESTAMP).total_seconds() >= CACHE_DURATION:
+        if not IS_UPDATING_SAP:
+            IS_UPDATING_SAP = True
+            threading.Thread(target=fetch_sap_background).start() 
+
+    return CACHE_DATA
 
 def cari_stok(raw_keyword, page=0, is_batch=False):
     data = get_data_lightweight()
