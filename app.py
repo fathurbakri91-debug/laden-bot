@@ -648,21 +648,34 @@ def webhook():
     msg = data.get('message') or data.get('text') or data.get('pesan')
     sender = data.get('sender') or data.get('from') or data.get('pengirim')
     member = data.get('member') or data.get('participant') or ""
+    msg_timestamp = data.get('timestamp')
 
     if 'data' in data and isinstance(data['data'], dict):
         if not msg: msg = data['data'].get('message') or data['data'].get('text')
         if not sender: sender = data['data'].get('sender') or data['data'].get('from')
         if not member: member = data['data'].get('member') or data['data'].get('participant') or ""
+        if not msg_timestamp: msg_timestamp = data['data'].get('timestamp')
+
+    # --- FITUR ANTI GHOST MESSAGE (Pesan Kadaluarsa) ---
+    current_time = time.time()
+    if msg_timestamp:
+        try:
+            ts = float(msg_timestamp)
+            if ts > 1e11: ts = ts / 1000.0 # Normalisasi jika format milidetik
+            if current_time - ts > 120: # Batas waktu 120 detik (2 menit)
+                log("Ghost message (pesan lama dari StarSender) diabaikan.")
+                return jsonify({"reply": "Ghost message ignored"}), 200
+        except Exception as e:
+            log(f"Error parsing timestamp: {e}")
+    # ---------------------------------------------------
 
     sender = sender or "Local"
     actual_user = member if member else sender
     
     # 1. DEBOUNCE LOGIC (Dipindah ke atas untuk mencegah Phantom Pagination)
-    current_time = time.time()
     msg_signature = f"{sender}_{msg}"
-
     if msg_signature in PROCESSED_WEBHOOKS:
-        if current_time - PROCESSED_WEBHOOKS[msg_signature] < 3: # Turunkan jadi 3 detik
+        if current_time - PROCESSED_WEBHOOKS[msg_signature] < 15: # Disetel 15 detik
             return jsonify({"reply": "Duplicate ignored"}), 200
             
     PROCESSED_WEBHOOKS[msg_signature] = current_time
