@@ -648,23 +648,32 @@ def webhook():
     msg = data.get('message') or data.get('text') or data.get('pesan')
     sender = data.get('sender') or data.get('from') or data.get('pengirim')
     member = data.get('member') or data.get('participant') or ""
-    msg_timestamp = data.get('timestamp')
-
+    
+    # Ambil Epoch Timestamp dari dalam object 'data' jika tersedia
+    msg_timestamp = None
     if 'data' in data and isinstance(data['data'], dict):
         if not msg: msg = data['data'].get('message') or data['data'].get('text')
         if not sender: sender = data['data'].get('sender') or data['data'].get('from')
         if not member: member = data['data'].get('member') or data['data'].get('participant') or ""
-        if not msg_timestamp: msg_timestamp = data['data'].get('timestamp')
+        msg_timestamp = data['data'].get('timestamp')
+        
+    # Fallback jika tidak ada di dalam 'data'
+    if not msg_timestamp: 
+        msg_timestamp = data.get('timestamp')
 
     # --- FITUR ANTI GHOST MESSAGE (Pesan Kadaluarsa) ---
     current_time = time.time()
     if msg_timestamp:
         try:
-            ts = float(msg_timestamp)
-            if ts > 1e11: ts = ts / 1000.0 # Normalisasi jika format milidetik
-            if current_time - ts > 120: # Batas waktu 120 detik (2 menit)
-                log("Ghost message (pesan lama dari StarSender) diabaikan.")
-                return jsonify({"reply": "Ghost message ignored"}), 200
+            # Abaikan jika StarSender mengirim format string tanggal alih-alih epoch
+            if isinstance(msg_timestamp, str) and '-' in msg_timestamp and ':' in msg_timestamp:
+                pass 
+            else:
+                ts = float(msg_timestamp)
+                if ts > 1e11: ts = ts / 1000.0 # Normalisasi jika format milidetik
+                if current_time - ts > 120: # Batas waktu 120 detik (2 menit)
+                    log("Ghost message (pesan lama dari StarSender) diabaikan.")
+                    return jsonify({"reply": "Ghost message ignored"}), 200
         except Exception as e:
             log(f"Error parsing timestamp: {e}")
     # ---------------------------------------------------
