@@ -640,7 +640,7 @@ def home():
 @app.route('/test', methods=['POST'])
 @app.route('/webhook', methods=['POST'])
 def webhook():
-    data = request.json
+    data = request.get_json(silent=True) or request.form.to_dict()
     log(f"Raw Webhook Data: {data}")
     if not data: 
         return jsonify({"reply": ""}), 400
@@ -700,36 +700,43 @@ def webhook():
         jawaban = proses_pesan(msg, sender)
     
     if jawaban:
-        # if FONNTE_TOKEN and "ISI_TOKEN" not in FONNTE_TOKEN:
-        #     try:
-        #         requests.post(
-        #             "https://api.fonnte.com/send", 
-        #             headers={"Authorization": FONNTE_TOKEN}, 
-        #             data={"target": sender, "message": jawaban},
-        #             timeout=5
-        #         )
-        #     except Exception as e:
-        #         log(f"Fonnte Send Error: {e}")
-                
         if sender == "Local":
-            log("Pesan tidak diteruskan ke Starsender karena nomor pengirim tidak ditemukan (Local).")
-        elif STARSENDER_API_KEY and "PASTE_API_KEY_DISINI" not in STARSENDER_API_KEY:
-            try:
-                requests.post(
-                    "https://api.starsender.online/api/send",
-                    headers={
-                        "Content-Type": "application/json", 
-                        "Authorization": STARSENDER_API_KEY
-                    },
-                    json={
-                        "messageType": "text",
-                        "to": sender,
-                        "body": jawaban
-                    },
-                    timeout=5
-                )
-            except Exception as e:
-                log(f"Starsender Send Error: {e}")
+            log("Pesan tidak diteruskan karena nomor pengirim tidak ditemukan (Local).")
+        elif 'sender' in data or ('data' in data and isinstance(data['data'], dict) and 'sender' in data['data']):
+            # Otomatis kirim lewat Fonnte jika webhook masuk dari Fonnte
+            if FONNTE_TOKEN and "ISI_TOKEN" not in FONNTE_TOKEN:
+                try:
+                    res = requests.post(
+                        "https://api.fonnte.com/send", 
+                        headers={"Authorization": FONNTE_TOKEN}, 
+                        data={"target": sender, "message": jawaban},
+                        timeout=10
+                    )
+                    log(f"Fonnte Response: {res.status_code} - {res.text}")
+                except Exception as e:
+                    log(f"Fonnte Send Error: {e}")
+            else:
+                log("⚠️ FONNTE_TOKEN belum diisi di Environment Render!")
+        elif 'from' in data or ('data' in data and isinstance(data['data'], dict) and 'from' in data['data']):
+            # Otomatis kirim lewat StarSender jika webhook masuk dari StarSender
+            if STARSENDER_API_KEY and "PASTE_API_KEY_DISINI" not in STARSENDER_API_KEY:
+                try:
+                    res = requests.post(
+                        "https://api.starsender.online/api/send",
+                        headers={
+                            "Content-Type": "application/json", 
+                            "Authorization": STARSENDER_API_KEY
+                        },
+                        json={
+                            "messageType": "text",
+                            "to": sender,
+                            "body": jawaban
+                        },
+                        timeout=10
+                    )
+                    log(f"Starsender Response: {res.status_code} - {res.text}")
+                except Exception as e:
+                    log(f"Starsender Send Error: {e}")
                 
         return jsonify({"reply": jawaban}), 200
         
